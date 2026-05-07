@@ -5,11 +5,12 @@ import optuna
 import time
 import warnings
 from optuna.samplers import TPESampler
-from sklearn.preprocessing import StandardScaler, QuantileTransformer
+from sklearn.preprocessing import StandardScaler, QuantileTransformer, PowerTransformer
 from sklearn.model_selection import KFold, cross_val_predict, cross_val_score
 from sklearn.svm import SVR
 from sklearn.neural_network import MLPRegressor
 from sklearn.linear_model import Ridge
+from sklearn.ensemble import ExtraTreesRegressor
 from sklearn.metrics import mean_absolute_percentage_error, r2_score, make_scorer
 from xgboost import XGBRegressor
 from lightgbm import LGBMRegressor
@@ -104,7 +105,7 @@ def impute_substance_cols(in_data):
             in_data.at[idx, LCT_COL] = SUBSTANCE_LOOKUP[ref_lcp][1]
 
         elif pd.notna(lct) and lct in CRITTEMP_TO_LiqCritPres:
-            ref_lcp = BOILTEMP_TO_LiqCritPres[lct]
+            ref_lcp = CRITTEMP_TO_LiqCritPres[lct]
             in_data.at[idx, LCP_COL] = ref_lcp
             in_data.at[idx, LBT_COL] = SUBSTANCE_LOOKUP[ref_lcp][0]
 
@@ -207,6 +208,10 @@ def add_engineered_features(in_data):
     in_data['Volume_Scaled_Distance'] = (
         in_data['Sensor_Distance_BLEVE'] / (in_data['Tank_Volume'] ** (1/3) + 1e-8)
     )
+
+    # Near-field flag: paper shows sensors at 5-10m are hardest to predict accurately
+    in_data['Is_Near_Field'] = (in_data['Sensor_Distance_BLEVE'] <= 10.0).astype(int)
+
     return in_data
 
 train = add_engineered_features(train)
@@ -246,6 +251,14 @@ print("Scaling complete.")
 print(f"X_train_scaled mean (should be ~0): {X_train_scaled.mean().abs().mean():.6f}")
 print(f"X_train_scaled std  (should be ~1): {X_train_scaled.std().mean():.6f}")
 
+# Power transform (Yeo-Johnson) — used only for SVR and MLP since their kernels
+# and activations work best on approximately Gaussian inputs. Many of the
+# engineered features (energy density, scaled distances) are heavy-tailed.
+power = PowerTransformer(method='yeo-johnson', standardize=True)
+X_train_power = pd.DataFrame(power.fit_transform(X_train), columns=X_train.columns, index=X_train.index)
+X_test_power  = pd.DataFrame(power.transform(X_test),     columns=X_test.columns,  index=X_test.index)
+print(f"Power transform applied to {X_train_power.shape[1]} features (for SVR/MLP only).")
+
 # Visualisations
 fig, axes = plt.subplots(1, 3, figsize=(15, 4))
 # Target distribution
@@ -277,10 +290,14 @@ print(f"X_test  (scaled):   {X_test_scaled.shape}")
 print(f"y_train range:      {y_train.min():.4f} – {y_train.max():.4f} bar")
 
 ##############################################################################
-# Model Development 
+# Model Development
 ##############################################################################
 
-# Single 5-fold split used inside Optuna objectives 
+# Suppress logs from optuna 
+warnings.filterwarnings('ignore')
+optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+# Single 5-fold split used inside Optuna objectives
 cv = KFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
 
 # Multiple 5-fold splits used to generate out of fold predictions
@@ -290,10 +307,12 @@ CV_SPLITS = [
     KFold(n_splits=5, shuffle=True, random_state=456),
     KFold(n_splits=5, shuffle=True, random_state=789),
     KFold(n_splits=5, shuffle=True, random_state=1001),
+    KFold(n_splits=5, shuffle=True, random_state=2024),
+    KFold(n_splits=5, shuffle=True, random_state=3141),
 ]
 
-# Train each model with 7 random seeds and average as it reduces variance from random initialisation.
-ENSEMBLE_SEEDS = [42, 123, 456, 789, 1001, 2024, 3141]
+# Train each model with 10 random seeds and average as it reduces variance from random initialisation.
+ENSEMBLE_SEEDS = [42, 123, 456, 789, 1001, 2024, 3141, 5000, 7777, 9999]
 
 # Quantile transform the target to a normal distribution
 qauntile = QuantileTransformer(output_distribution='normal', n_quantiles=min(1000, len(y_train)), random_state=RANDOM_STATE)
@@ -310,7 +329,6 @@ def mape_in_bar(y_real_quantile, y_pred_quantile):
 
 mape_scorer = make_scorer(mape_in_bar, greater_is_better=False)
 
-# Average predictions from list of models 
 def average_predictions(models, X):
     return np.mean([quant_to_bar(m.predict(X)) for m in models], axis=0)
 
@@ -388,7 +406,7 @@ def xgb_objective(trial):
         'gamma':            trial.suggest_float('gamma', 0.0, 1.0),
     }
     model = XGBRegressor(tree_method='hist', n_jobs=-1, random_state=RANDOM_STATE, verbosity=0, **params)
-    scores = cross_val_score(model, X_train, y_qauntile, cv=cv, scoring=mape_scorer, n_jobs=1)
+    scores = cross_val_score(model, X_train_power, y_qauntile, cv=cv, scoring=mape_scorer, n_jobs=1)
     return -scores.mean()
 
 t0 = time.time()
@@ -401,7 +419,7 @@ print(f"Best params found: {xgb_study.best_params}")
 xgb_results = evaluate_model(
     'XGBoost',
     lambda seed: XGBRegressor(tree_method='hist', n_jobs=-1, random_state=seed, verbosity=0, **xgb_study.best_params),
-    X_train, y_qauntile, y_train, n_jobs_cv=1
+    X_train_power, y_qauntile, y_train, n_jobs_cv=1
 )
 
 
@@ -422,7 +440,7 @@ def lgb_objective(trial):
         'min_child_samples': trial.suggest_int('min_child_samples', 5, 50),
     }
     model = LGBMRegressor(n_jobs=-1, random_state=RANDOM_STATE, verbose=-1, **params)
-    scores = cross_val_score(model, X_train, y_qauntile, cv=cv, scoring=mape_scorer, n_jobs=1)
+    scores = cross_val_score(model, X_train_power, y_qauntile, cv=cv, scoring=mape_scorer, n_jobs=1)
     return -scores.mean()
 
 t0 = time.time()
@@ -435,7 +453,7 @@ print(f"Best params found: {lgb_study.best_params}")
 lgb_results = evaluate_model(
     'LightGBM',
     lambda seed: LGBMRegressor(n_jobs=-1, random_state=seed, verbose=-1, **lgb_study.best_params),
-    X_train, y_qauntile, y_train, n_jobs_cv=1
+    X_train_power, y_qauntile, y_train, n_jobs_cv=1
 )
 
 
@@ -454,7 +472,7 @@ def cat_objective(trial):
     }
     model = CatBoostRegressor(bootstrap_type='Bernoulli', thread_count=-1,
                               random_seed=RANDOM_STATE, verbose=0, **params)
-    scores = cross_val_score(model, X_train, y_qauntile, cv=cv, scoring=mape_scorer, n_jobs=1)
+    scores = cross_val_score(model, X_train_power, y_qauntile, cv=cv, scoring=mape_scorer, n_jobs=1)
     return -scores.mean()
 
 t0 = time.time()
@@ -468,7 +486,7 @@ cat_results = evaluate_model(
     'CatBoost',
     lambda seed: CatBoostRegressor(bootstrap_type='Bernoulli', thread_count=-1,
                                    random_seed=seed, verbose=0, **cat_study.best_params),
-    X_train, y_qauntile, y_train, n_jobs_cv=1
+    X_train_power, y_qauntile, y_train, n_jobs_cv=1
 )
 
 
@@ -483,7 +501,7 @@ def svr_objective(trial):
     gamma      = trial.suggest_float('gamma_val', 1e-5, 1.0, log=True) \
                  if gamma_type == 'numeric' else gamma_type
     model  = SVR(kernel='rbf', C=C, epsilon=epsilon, gamma=gamma, cache_size=1000)
-    scores = cross_val_score(model, X_train_scaled, y_qauntile, cv=cv, scoring=mape_scorer, n_jobs=-1)
+    scores = cross_val_score(model, X_train_power, y_qauntile, cv=cv, scoring=mape_scorer, n_jobs=-1)
     return -scores.mean()
 
 t0 = time.time()
@@ -501,7 +519,7 @@ print(f"Best params: {svr_best_params}")
 svr_results = evaluate_model(
     'SVR',
     lambda seed: SVR(kernel='rbf', cache_size=1000, **svr_best_params),
-    X_train_scaled, y_qauntile, y_train, n_jobs_cv=-1
+    X_train_power, y_qauntile, y_train, n_jobs_cv=-1
 )
 
 
@@ -523,7 +541,7 @@ def mlp_objective(trial):
     model  = MLPRegressor(solver='adam', early_stopping=True, validation_fraction=0.1,
                           n_iter_no_change=50, max_iter=500, random_state=RANDOM_STATE,
                           learning_rate='adaptive', **params)
-    scores = cross_val_score(model, X_train_scaled, y_qauntile, cv=cv, scoring=mape_scorer, n_jobs=1)
+    scores = cross_val_score(model, X_train_power, y_qauntile, cv=cv, scoring=mape_scorer, n_jobs=1)
     return -scores.mean()
 
 t0 = time.time()
@@ -549,31 +567,64 @@ mlp_results = evaluate_model(
     lambda seed: MLPRegressor(solver='adam', early_stopping=True, validation_fraction=0.1,
                               n_iter_no_change=50, max_iter=500, random_state=seed,
                               learning_rate='adaptive', **mlp_best),
-    X_train_scaled, y_qauntile, y_train, n_jobs_cv=1, parallel_seeds=True
+    X_train_power, y_qauntile, y_train, n_jobs_cv=1, parallel_seeds=True
+)
+
+
+
+# MODEL 6 — EXTRA TREES REGRESSOR
+# Bagging with fully random thresholds — genuinely different from boosting models.
+# Papers show combining diverse model families improves ensemble performance.
+print("\n\n Model 6/6:  Extra Trees Regressor ")
+
+def et_objective(trial):
+    params = {
+        'n_estimators':      trial.suggest_int('n_estimators', 100, 1000, step=100),
+        'max_depth':         trial.suggest_int('max_depth', 5, 30),
+        'min_samples_split': trial.suggest_int('min_samples_split', 2, 20),
+        'min_samples_leaf':  trial.suggest_int('min_samples_leaf', 1, 10),
+        'max_features':      trial.suggest_float('max_features', 0.3, 1.0),
+    }
+    model = ExtraTreesRegressor(n_jobs=-1, random_state=RANDOM_STATE, **params)
+    scores = cross_val_score(model, X_train_power, y_qauntile, cv=cv, scoring=mape_scorer, n_jobs=1)
+    return -scores.mean()
+
+t0 = time.time()
+et_study = optuna.create_study(direction='minimize', sampler=TPESampler(seed=RANDOM_STATE))
+et_study.optimize(et_objective, n_trials=100, show_progress_bar=True)
+print(f"Extra Trees study done in {time.time()-t0:.0f}s  |  best CV MAPE: {et_study.best_value:.4f}")
+print(f"Best params found: {et_study.best_params}")
+
+et_results = evaluate_model(
+    'ExtraTrees',
+    lambda seed: ExtraTreesRegressor(n_jobs=-1, random_state=seed, **et_study.best_params),
+    X_train_power, y_qauntile, y_train, n_jobs_cv=1
 )
 
 
 
 ##############################################################################
-# Model Comparison and Ensembling 
+# Model Comparison and Ensembling
 ##############################################################################
 
-model_names = ['XGBoost', 'LightGBM', 'CatBoost', 'SVR', 'MLP']
+model_names = ['XGBoost', 'LightGBM', 'CatBoost', 'SVR', 'MLP', 'ExtraTrees']
 all_results = {
-    'XGBoost': xgb_results,
-    'LightGBM': lgb_results,
-    'CatBoost': cat_results,
-    'SVR': svr_results,
-    'MLP': mlp_results,
+    'XGBoost':    xgb_results,
+    'LightGBM':   lgb_results,
+    'CatBoost':   cat_results,
+    'SVR':        svr_results,
+    'MLP':        mlp_results,
+    'ExtraTrees': et_results,
 }
 
 #keep track of which features were used for each model
 X_for_model = {
-    'XGBoost':  (X_train, X_test),
-    'LightGBM': (X_train, X_test),
-    'CatBoost': (X_train, X_test),
-    'SVR':      (X_train_scaled, X_test_scaled),
-    'MLP':      (X_train_scaled, X_test_scaled),
+    'XGBoost':    (X_train_power, X_test_power),
+    'LightGBM':   (X_train_power, X_test_power),
+    'CatBoost':   (X_train_power, X_test_power),
+    'SVR':        (X_train_power, X_test_power),
+    'MLP':        (X_train_power, X_test_power),
+    'ExtraTrees': (X_train_power, X_test_power),
 }
 
 
@@ -594,8 +645,6 @@ print(f"\nBest individual model: {best_model_name}  (CV MAPE = {all_results[best
 
 
 # Ensemble 1 — Weighted Average 
-
-
 print("\n\n Ensemble: Weighted Average ")
 
 # Weight done so that each model uses 1 / its CV MAPE so lower-error models contribute more, then normalise so the weights sum to 1.
@@ -642,10 +691,10 @@ stack_train_pred = meta.predict(stack_oof)
 stack_train_mape = mean_absolute_percentage_error(y_train, stack_train_pred)
 stack_train_r2   = r2_score(y_train, stack_train_pred)
 
-weights = []
+weight_strs = []
 for name, coef in zip(model_names, meta.coef_):
-    weights.append(f"{name}={coef:.3f}")
-print("Ridge meta weights:", ", ".join(weights))
+    weight_strs.append(f"{name}={coef:.3f}")
+print("Ridge meta weights:", ", ".join(weight_strs))
 print(f"Stacking — Train MAPE: {stack_train_mape:.4f}  |  R2: {stack_train_r2:.4f}")
 print(f"Stacking — CV(5) MAPE: {stack_cv_mape:.4f}  |  R2: {stack_cv_r2:.4f}")
 
